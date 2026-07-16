@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multi-Agent Self-Driving Lab</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">AI-Assisted Low-Temperature Conductivity Measurement</div>
+      <h1>Multi-Agent Self-Driving Lab Console</h1>
+    </div>
+    <div class="runtime">
+      <span id="llmState" class="status-pill idle">LLM: pending</span>
+      <span id="runState" class="status-pill idle">Workflow: idle</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel command-panel">
+      <div class="panel-header">
+        <h2>Experiment Command</h2>
+      </div>
+      <label for="goal">实验目标</label>
+      <textarea id="goal" spellcheck="false">Measure low-temperature conductivity from 300 K to 180 K, identify possible phase-transition interval, and adapt cooling step.</textarea>
+
+      <div class="control-row">
+        <label class="switch">
+          <input id="simulationMode" type="checkbox" checked>
+          <span>Simulation mode</span>
+        </label>
+        <button id="runBtn">Run Agent Workflow</button>
+      </div>
+
+      <div class="section-title">Agent Roles</div>
+      <div id="agentList" class="agent-list"></div>
+    </section>
+
+    <section class="panel timeline-panel">
+      <div class="panel-header">
+        <h2>Agent Trace</h2>
+        <button id="clearBtn" class="ghost">Clear</button>
+      </div>
+      <div id="timeline" class="timeline empty">
+        <div class="empty-state">等待启动工作流</div>
+      </div>
+    </section>
+
+    <section class="panel insight-panel">
+      <div class="panel-header">
+        <h2>Live Insights</h2>
+      </div>
+
+      <div class="metric-grid">
+        <div class="metric">
+          <span>Predicted interval</span>
+          <strong id="intervalMetric">--</strong>
+        </div>
+        <div class="metric">
+          <span>Confidence</span>
+          <strong id="confidenceMetric">--</strong>
+        </div>
+        <div class="metric">
+          <span>Rb</span>
+          <strong id="rbMetric">--</strong>
+        </div>
+        <div class="metric">
+          <span>Conductivity</span>
+          <strong id="sigmaMetric">--</strong>
+        </div>
+      </div>
+
+      <div class="section-title">RAG Query</div>
+      <div class="rag-search">
+        <input id="ragInput" value="EIS Rb fitting and phase transition prediction">
+        <button id="ragBtn" class="ghost">Search</button>
+      </div>
+      <div id="ragResults" class="rag-results"></div>
+
+      <div class="section-title">Report Preview</div>
+      <pre id="reportPreview" class="report-preview">No report generated yet.</pre>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

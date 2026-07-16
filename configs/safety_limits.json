@@ -1,0 +1,14 @@
+{
+  "temperature_k": {
+    "min": 77,
+    "max": 400
+  },
+  "cooling": {
+    "max_step_k": 20,
+    "max_wait_seconds": 7200
+  },
+  "measurement": {
+    "max_retries": 3,
+    "require_human_approval_for_hardware": true
+  }
+}

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+web_server.log
+web_server.err.log
+memory/report.md
+memory/simulated_eis/
+rag/vector_index.pkl

@@ -1,0 +1,8 @@
+{
+  "status": "idle",
+  "current_temperature_k": null,
+  "target_temperature_k": null,
+  "latest_action": null,
+  "active_agent": null,
+  "requires_human_approval": false
+}

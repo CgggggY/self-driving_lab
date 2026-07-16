@@ -1,0 +1,19 @@
+{
+  "experiment_name": "AI-assisted low-temperature conductivity measurement",
+  "sample_id": "demo_sample",
+  "temperature_range": {
+    "start_k": 300,
+    "end_k": 180,
+    "coarse_step_k": 10,
+    "fine_step_k": 1
+  },
+  "eis": {
+    "high_frequency_hz": 10000,
+    "low_frequency_hz": 1,
+    "initial_voltage_v": 0
+  },
+  "sample_geometry": {
+    "thickness_cm": 0.1,
+    "area_cm2": 1.0
+  }
+}

@@ -1,0 +1,11 @@
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+requests
+Flask
+pyserial
+opencv-python
+pyautogui
+pillow
