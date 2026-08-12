@@ -1,1 +1,1 @@
-"""LangChain v1 implementation for the self-driving lab Phase 1."""
+"""LangChain v1 multi-agent implementation for the self-driving lab."""
