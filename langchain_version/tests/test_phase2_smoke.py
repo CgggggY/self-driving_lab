@@ -7,6 +7,7 @@ import os
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
@@ -24,7 +25,10 @@ from langchain_version.tests.scripted_model import (
     ScriptedToolCallingModel,
     tool_call,
 )
+from langchain_version.tests.fixtures import write_fit_ready_eis_fixture
+from langchain_version.tools.measurement_tools import run_eis_measurement
 from langchain_version.tools.temperature_tools import (
+    read_current_temperature,
     reset_temperature_simulation_state,
     set_target_temperature,
 )
@@ -84,11 +88,13 @@ def _measurement_model() -> ReactiveToolCallingModel:
                 "measurement-run",
             )
         result = _json_content(messages[-1])
+        # Fixture creation belongs to tests, never to the production Measurement Tool.
+        write_fit_ready_eis_fixture(result["file_path"], 260.0)
         return AIMessage(
             content=json.dumps(
                 {
                     "measurement_status": "success",
-                    "temperature_k": result["temperature_k"],
+                    "temperature_k": 260.0,
                     "simulation": result["simulation"],
                     "file_path": result["file_path"],
                 }
@@ -96,6 +102,31 @@ def _measurement_model() -> ReactiveToolCallingModel:
         )
 
     return ReactiveToolCallingModel(responder=respond)
+
+
+class _FailIfInvokedAgent:
+    """Make an unexpected specialist call fail a minimal-routing contract test."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+    def invoke(self, _input: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError(f"Unexpected specialist invocation: {self.label}")
+
+
+def _specialist_mapping(**overrides: Any) -> dict[str, Any]:
+    """Build a six-tool mapping whose non-overridden agents must stay unused."""
+    names = [
+        "temperature_control_subagent",
+        "measurement_subagent",
+        "data_processing_subagent",
+        "strategy_subagent",
+        "safety_subagent",
+        "report_subagent",
+    ]
+    mapping = {name: _FailIfInvokedAgent(name) for name in names}
+    mapping.update(overrides)
+    return mapping
 
 
 def _data_model() -> ReactiveToolCallingModel:
@@ -578,6 +609,139 @@ class Phase2SmokeTests(unittest.TestCase):
         final = _json_content(result["messages"][-1])
         self.assertEqual(final["model_type"], "GBDT_quantile_placeholder")
         self.assertTrue(Path(final["report_path"]).is_file())
+
+    def test_f_supervisor_temperature_only_uses_minimal_route(self) -> None:
+        """Scripted routing verifies subset composition, not real-LLM intent quality."""
+        traces: list[tuple[str, list[BaseMessage]]] = []
+        supervisor_model = ScriptedToolCallingModel(
+            responses=[
+                tool_call(
+                    "temperature_control_subagent",
+                    {"query": "Connect and stabilize at 260 K."},
+                    "minimal-temperature",
+                ),
+                AIMessage(content="Temperature-only goal is satisfied."),
+            ]
+        )
+        result = build_supervisor(
+            model=supervisor_model,
+            specialist_agents=_specialist_mapping(
+                temperature_control_subagent=build_temperature_agent(
+                    _temperature_model()
+                )
+            ),
+            message_recorder=lambda label, messages: traces.append((label, messages)),
+        ).invoke(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Connect the controller and stabilize at 260 K.",
+                    }
+                ]
+            }
+        )
+        _assert_react_trace(self, result, ["temperature_control_subagent"])
+        self.assertEqual([label for label, _messages in traces], ["Temperature Agent"])
+
+    def test_g_supervisor_safety_only_does_not_execute_temperature(self) -> None:
+        """A safety review can terminate without invoking a hardware-action agent."""
+        traces: list[tuple[str, list[BaseMessage]]] = []
+        supervisor_model = ScriptedToolCallingModel(
+            responses=[
+                tool_call(
+                    "safety_subagent",
+                    {"query": "Review whether 500 K is a safe target."},
+                    "minimal-safety",
+                ),
+                AIMessage(content="500 K is rejected; no action was executed."),
+            ]
+        )
+        result = build_supervisor(
+            model=supervisor_model,
+            specialist_agents=_specialist_mapping(
+                safety_subagent=build_safety_agent(_safety_model(500.0))
+            ),
+            message_recorder=lambda label, messages: traces.append((label, messages)),
+        ).invoke(
+            {"messages": [{"role": "user", "content": "Is 500 K a safe target?"}]}
+        )
+        _assert_react_trace(self, result, ["safety_subagent"])
+        self.assertEqual([label for label, _messages in traces], ["Safety Agent"])
+        self.assertFalse(read_current_temperature.invoke({})["success"])
+
+    def test_h_supervisor_data_only_skips_measurement(self) -> None:
+        """A supplied valid file and geometry can route directly to Data Processing."""
+        fixture_path = write_fit_ready_eis_fixture(
+            "memory/simulated_eis/data_only_fixture.txt"
+        )
+        traces: list[tuple[str, list[BaseMessage]]] = []
+
+        def respond(messages: list[BaseMessage], index: int) -> AIMessage:
+            if index == 0:
+                return tool_call(
+                    "data_processing_subagent",
+                    {
+                        "query": json.dumps(
+                            {
+                                "file_path": fixture_path,
+                                "thickness_cm": 0.1,
+                                "area_cm2": 1.0,
+                            }
+                        )
+                    },
+                    "minimal-data",
+                )
+            result = _json_content(messages[-1])
+            self.assertGreater(result["conductivity_s_cm"], 0)
+            return AIMessage(content="The supplied EIS file has been analyzed.")
+
+        result = build_supervisor(
+            model=ReactiveToolCallingModel(responder=respond),
+            specialist_agents=_specialist_mapping(
+                data_processing_subagent=build_data_processing_agent(_data_model())
+            ),
+            message_recorder=lambda label, messages: traces.append((label, messages)),
+        ).invoke(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Analyze EIS file {fixture_path} using thickness 0.1 cm "
+                            "and area 1.0 cm2."
+                        ),
+                    }
+                ]
+            }
+        )
+        _assert_react_trace(self, result, ["data_processing_subagent"])
+        self.assertEqual(
+            [label for label, _messages in traces],
+            ["Data Processing Agent"],
+        )
+
+    def test_i_measurement_adapter_preserves_legacy_business_output(self) -> None:
+        """The production adapter validates and returns the legacy result unchanged."""
+        legacy_result = {
+            "measurement_finished": True,
+            "file_path": "legacy-output.txt",
+            "simulation": True,
+            "legacy_marker": "unchanged",
+        }
+        with patch(
+            "langchain_version.tools.measurement_tools.legacy_run_eis_measurement",
+            return_value=legacy_result.copy(),
+        ) as legacy_measurement:
+            result = run_eis_measurement.invoke(
+                {"temperature_k": 260.0, "save_dir": "memory/simulated_eis"}
+            )
+
+        self.assertEqual(result, legacy_result)
+        legacy_measurement.assert_called_once_with(
+            260.0,
+            "memory/simulated_eis",
+        )
 
 
 if __name__ == "__main__":

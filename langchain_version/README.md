@@ -57,6 +57,8 @@ LLM -> tool_call -> ToolMessage -> LLM -> next tool_call / final answer
 
 Supervisor 根据用户目标和已返回结果动态决定下一个 Sub-Agent，Python 中没有写死 Agent 调用顺序。子 Agent 在独立 messages 上下文中完成本领域 ReAct，Wrapper 只把子 Agent 的 final response 返回给 Supervisor。
 
+Supervisor 遵循 minimal delegation：只调用完成当前目标所必需的专业 Agent。每次收到专业 Agent 结果后，先判断用户目标是否已经完成；若已完成则直接回答，不自动扩展成测量、分析、策略和报告的全流水线。Safety Agent 用于显式安全审查、异常大步长或高风险/模糊动作，普通温控仍由 Temperature Tool 的确定性安全检查提供最终执行边界。
+
 Phase 2 尚未定义结构化 `LabState`。跨 Agent 数据通过 Supervisor 当前 messages 中的 ToolMessage 和下一次显式 query 传递，例如：
 
 ```text
@@ -67,12 +69,74 @@ Measurement final: file_path=...
 
 `--trace` 可以分别查看 Supervisor 与每个实际被调用子 Agent 的消息边界。
 
-仓库中的 smoke tests 使用可控的 tool-calling 测试模型驱动真实 `create_agent()` runtime，因此无需在线 API 也能验证消息循环和工具隔离；它只存在于测试目录，不是产品运行时的 fake LLM fallback。
+仓库中的 smoke tests 使用可控的 tool-calling 测试模型驱动真实 `create_agent()` runtime，因此无需在线 API 也能验证消息循环、工具隔离和 Sub-Agent 子集组合；它只存在于测试目录，不是产品运行时的 fake LLM fallback。Scripted routing tests 验证的是“架构允许选择 specialist subset，系统没有固定流水线”，并不声称能够证明真实 LLM 的 routing quality。
+
+## Dynamic delegation examples
+
+### Example A：仅温控
+
+User：`Connect the controller and stabilize temperature at 260 K.`
+
+```text
+User
+  -> Supervisor
+  -> Temperature Agent
+  -> Supervisor
+  -> Final
+```
+
+目标在温度稳定后已经满足，因此不调用 Measurement、Data Processing、Strategy 或 Report。
+
+### Example B：仅分析已有 EIS 文件
+
+User：`Analyze EIS file xxx.txt using thickness 0.1 cm and area 1.0 cm2.`
+
+```text
+User
+  -> Supervisor
+  -> Data Processing Agent
+  -> Supervisor
+  -> Final
+```
+
+用户已经给出文件和样品几何参数，因此无需先调用 Temperature 或 Measurement。
+
+### Example C：仅安全审查
+
+User：`Is 500 K a safe target?`
+
+```text
+User
+  -> Supervisor
+  -> Safety Agent
+  -> Supervisor
+  -> Final
+```
+
+Safety Agent 只审查风险，不实际调用 `set_target_temperature` 或执行温控动作。
+
+### Example D：完整闭环任务
+
+User：`Run a complete closed-loop conductivity experiment and generate a report.`
+
+```text
+User
+  -> Supervisor
+  -> Safety / Temperature
+  -> Measurement
+  -> Data Processing
+  -> Strategy
+  -> ...
+  -> Report
+  -> Supervisor Final
+```
+
+只有完整实验目标才可能组合较长链路。Agent 顺序没有编码成 Python workflow；上面的完整链条只是 Supervisor 在运行时根据用户目标和中间结果形成的一种可能路线。
 
 ## 真实性与安全边界
 
 - Temperature 和 CHI 当前都只实现 simulation mode；hardware mode 明确抛出 `NotImplementedError`，不能宣称已接入真机闭环。
-- Measurement simulation 会生成确定性的、可供现有 Rb 算法读取的 EIS fixture，并在结果中明确标记。
+- Measurement Tool 是薄适配层：输入校验后调用根目录已有 CHI measurement function，并原样保留其业务输出，不为测试改写测量文件。可拟合的确定性 EIS fixture 仅由 `langchain_version/tests/fixtures.py` 创建。
 - `set_target_temperature` 自身仍从 `configs/safety_limits.json` 执行 Python 安全校验。Safety Agent 的审查结果不能绕过执行 Tool 的最终约束。
 - Strategy Tool 返回的 `GBDT_quantile_placeholder` 是基于曲线梯度、曲率和形状特征的 Phase 2 启发式 demo predictor，不是已经加载或训练完成的真实 GBDT 分位数模型。未来可替换工具内部实现而保持 Agent 接口不变。
 - Report Agent 不使用 RAG，只整理 Supervisor 显式提供的实际结果，并区分 simulation、确定性计算和 heuristic prediction。
