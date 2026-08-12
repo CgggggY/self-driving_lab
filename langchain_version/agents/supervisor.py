@@ -6,11 +6,13 @@ from collections.abc import Callable
 from typing import Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain.tools import tool
 from langchain_core.messages import BaseMessage
 
 from langchain_version.agents.data_processing_agent import build_data_processing_agent
 from langchain_version.agents.measurement_agent import build_measurement_agent
+from langchain_version.agents.memory_agent import build_memory_agent
 from langchain_version.agents.report_agent import build_report_agent
 from langchain_version.agents.safety_agent import build_safety_agent
 from langchain_version.agents.strategy_agent import build_strategy_agent
@@ -33,6 +35,10 @@ Your available specialists are:
 - strategy_subagent: estimate a transition interval and recommend a temperature step.
 - safety_subagent: review temperature limits and cooling-step risk.
 - report_subagent: write a factual Markdown experiment report.
+- memory_subagent: save or retrieve cross-thread sample and experiment knowledge
+  from the application's LangGraph Store.
+- external_knowledge_subagent, when available: query tools hosted by a separate MCP
+  process, such as the demo sample catalog or instrument manual service.
 
 Delegate domain work through these tools. You do not possess atomic laboratory
 tools and must never claim to execute them directly. For multi-stage tasks, use the
@@ -55,6 +61,9 @@ specialists. In particular:
   temperature or hardware action.
 - Generate a report only when the user requests one or the larger task explicitly
   requires one.
+- Use Memory Agent for facts the user asks to remember or retrieve across threads.
+- Use External Knowledge Agent only for explicitly requested external catalog/manual
+  information; MCP is not application memory.
 - Safety Agent is not mandatory before every ordinary temperature action because
   execution tools enforce hard safety limits. Use Safety Agent for explicit safety
   review, risk assessment, unusual or large steps, or ambiguous/high-risk actions.
@@ -95,6 +104,10 @@ SUBAGENT_DESCRIPTIONS = {
     "report_subagent": (
         "Delegate generation of a factual Markdown report from supplied results only."
     ),
+    "memory_subagent": (
+        "Save or retrieve cross-thread sample and experiment facts through the "
+        "application's shared LangGraph Store."
+    ),
 }
 
 SUBAGENT_LABELS = {
@@ -104,6 +117,23 @@ SUBAGENT_LABELS = {
     "strategy_subagent": "Strategy Agent",
     "safety_subagent": "Safety Agent",
     "report_subagent": "Report Agent",
+    "memory_subagent": "Memory Agent",
+}
+
+
+HITL_INTERRUPT_POLICY = {
+    "temperature_control_subagent": {
+        "allowed_decisions": ["approve", "edit", "reject"]
+    },
+    "measurement_subagent": {
+        "allowed_decisions": ["approve", "reject"]
+    },
+    "data_processing_subagent": False,
+    "strategy_subagent": False,
+    "safety_subagent": False,
+    "report_subagent": False,
+    "memory_subagent": False,
+    "external_knowledge_subagent": False,
 }
 
 
@@ -136,6 +166,28 @@ def create_subagent_tool(
     return subagent_tool
 
 
+def create_async_subagent_tool(
+    tool_name: str,
+    description: str,
+    subagent: Any,
+    agent_label: str,
+    message_recorder: TraceRecorder | None = None,
+) -> Any:
+    """Wrap an async specialist, such as an MCP-backed Agent, as a tool."""
+
+    @tool(tool_name, description=description)
+    async def async_subagent_tool(query: str) -> str:
+        result = await subagent.ainvoke(
+            {"messages": [{"role": "user", "content": query}]}
+        )
+        messages = list(result["messages"])
+        if message_recorder is not None:
+            message_recorder(agent_label, messages)
+        return _message_content_as_text(messages[-1])
+
+    return async_subagent_tool
+
+
 def create_temperature_subagent_tool(
     temperature_agent: Any,
     message_recorder: Callable[[list[BaseMessage]], None] | None = None,
@@ -159,10 +211,14 @@ def build_supervisor(
     specialist_agents: dict[str, Any] | None = None,
     message_recorder: TraceRecorder | None = None,
     temperature_agent: Any | None = None,
+    checkpointer: Any | None = None,
+    store: Any | None = None,
+    enable_hitl: bool = False,
+    external_knowledge_agent: Any | None = None,
 ) -> Any:
-    """Build a Supervisor that owns only six high-level Sub-Agent tools."""
+    """Build a Supervisor that owns only high-level Sub-Agent tools."""
     shared_model = model or create_chat_model()
-    specialists = specialist_agents or {
+    specialists = dict(specialist_agents) if specialist_agents is not None else {
         "temperature_control_subagent": temperature_agent
         or build_temperature_agent(shared_model),
         "measurement_subagent": build_measurement_agent(shared_model),
@@ -170,9 +226,20 @@ def build_supervisor(
         "strategy_subagent": build_strategy_agent(shared_model),
         "safety_subagent": build_safety_agent(shared_model),
         "report_subagent": build_report_agent(shared_model),
+        "memory_subagent": build_memory_agent(shared_model, store=store),
     }
 
-    expected = set(SUBAGENT_DESCRIPTIONS)
+    descriptions = dict(SUBAGENT_DESCRIPTIONS)
+    labels = dict(SUBAGENT_LABELS)
+    if external_knowledge_agent is not None:
+        specialists["external_knowledge_subagent"] = external_knowledge_agent
+        descriptions["external_knowledge_subagent"] = (
+            "Query an external demo sample catalog or instrument manual through "
+            "MCP-adapted tools hosted by a separate process."
+        )
+        labels["external_knowledge_subagent"] = "External Knowledge Agent"
+
+    expected = set(descriptions)
     missing = expected.difference(specialists)
     extra = set(specialists).difference(expected)
     if missing or extra:
@@ -183,16 +250,40 @@ def build_supervisor(
     subagent_tools = [
         create_subagent_tool(
             tool_name=tool_name,
-            description=SUBAGENT_DESCRIPTIONS[tool_name],
+            description=descriptions[tool_name],
             subagent=specialists[tool_name],
-            agent_label=SUBAGENT_LABELS[tool_name],
+            agent_label=labels[tool_name],
             message_recorder=message_recorder,
         )
-        for tool_name in SUBAGENT_DESCRIPTIONS
+        for tool_name in descriptions
+        if tool_name != "external_knowledge_subagent"
     ]
+    if external_knowledge_agent is not None:
+        subagent_tools.append(
+            create_async_subagent_tool(
+                tool_name="external_knowledge_subagent",
+                description=descriptions["external_knowledge_subagent"],
+                subagent=external_knowledge_agent,
+                agent_label=labels["external_knowledge_subagent"],
+                message_recorder=message_recorder,
+            )
+        )
+    middleware = []
+    if enable_hitl:
+        if checkpointer is None:
+            raise ValueError("HITL requires a checkpointer for interrupt/resume state.")
+        middleware.append(
+            HumanInTheLoopMiddleware(
+                interrupt_on=HITL_INTERRUPT_POLICY,
+                description_prefix="Lab action pending human review",
+            )
+        )
     return create_agent(
         model=shared_model,
         tools=subagent_tools,
         system_prompt=SUPERVISOR_PROMPT,
+        middleware=middleware,
+        checkpointer=checkpointer,
+        store=store,
         name="supervisor",
     )

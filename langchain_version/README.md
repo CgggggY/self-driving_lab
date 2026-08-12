@@ -1,155 +1,141 @@
-# LangChain 多 Agent 版本：Phase 2
+# LangChain 多 Agent 版本：Phase 3
 
-本目录是原项目的并行学习版本。Phase 2 将温控、测量、数据处理、实验策略、安全审查和报告整理迁移为相互隔离的 LangChain 专业 Agent，同时保留根目录旧版 `agents/`、`tools/`、`workflows/`、`llm/`、`rag/` 和 `main.py`。
+本目录是在不改动旧版平台的前提下新增的 LangChain/LangGraph 学习实现。Phase 3 保留 Phase 2 的动态多 Agent 层级，并补充 Checkpointer、Store、Memory Agent、Human-in-the-loop（HITL）和真实 MCP 进程通信。
 
-## 为什么目录名是 `langchain_version/`
-
-若在仓库根目录创建本地 `langchain/` 包，Python 会优先导入本地目录，从而遮蔽第三方 `langchain`，破坏 `from langchain.agents import create_agent`。因此采用 `langchain_version/` 保证依赖解析正确。
-
-## Phase 2 架构
+## 核心架构
 
 ```text
 User
-  -> Supervisor Agent (create_agent)
-       |-- temperature_control_subagent
-       |     -> Temperature Agent (create_agent)
-       |          -> five temperature tools
-       |-- measurement_subagent
-       |     -> Measurement Agent (create_agent)
-       |          -> three CHI tools
-       |-- data_processing_subagent
-       |     -> Data Processing Agent (create_agent)
-       |          -> four EIS/data tools
-       |-- strategy_subagent
-       |     -> Strategy Agent (create_agent)
-       |          -> two transition/step tools
-       |-- safety_subagent
-       |     -> Safety Agent (create_agent)
-       |          -> two deterministic safety tools
-       `-- report_subagent
-             -> Report Agent (create_agent)
-                  -> Markdown report tool
+  |
+  v
+Supervisor Agent (create_agent)
+  |-- SQLite Checkpointer
+  |     `-- thread-scoped short-term persistence
+  |-- HumanInTheLoopMiddleware
+  |     `-- interrupt / approve / reject / edit / resume
+  |-- Temperature / Measurement / Data / Strategy / Safety / Report Agents
+  |     `-- each Specialist create_agent -> isolated atomic tools
+  |-- Memory Agent
+  |     `-- ToolRuntime.store -> shared InMemoryStore
+  `-- External Knowledge Agent
+        `-- MCP adapter -> stdio -> FastMCP demo server
 ```
 
-Supervisor 只拥有六个 Sub-Agent Tools，不直接拥有任何底层实验工具。每个专业 Agent 也只看到自己的原子工具，从而形成清晰的职责与权限边界。
+调用层级始终是：
 
-## Agent 与 Tools
+```text
+User -> Supervisor create_agent -> Specialist as Tool
+     -> Specialist create_agent -> Atomic Tools
+```
 
-| Agent | 可见 Tools |
+Supervisor 只拥有高层 `*_subagent` 工具，不直接拥有实验原子工具。它根据当前用户目标和已有 `ToolMessage` 动态选择所需 specialist；Python 中没有写死固定实验工作流。原则是：**Only call specialists necessary to satisfy the current user goal.**
+
+## Specialist 与工具边界
+
+| Specialist | 可见能力 |
 |---|---|
-| Temperature Agent | `connect_temperature_controller`, `read_current_temperature`, `set_target_temperature`, `wait_until_stable`, `emergency_stop_temperature_control` |
-| Measurement Agent | `check_chi_connection`, `set_chi_parameters`, `run_eis_measurement` |
-| Data Processing Agent | `read_eis_file`, `fit_rb`, `calculate_conductivity`, `fit_arrhenius` |
-| Strategy Agent | `predict_transition_interval`, `recommend_next_step` |
-| Safety Agent | `check_temperature_limits`, `check_cooling_step` |
-| Report Agent | `generate_experiment_report` |
-| Supervisor | 六个对应的 `*_subagent` 工具 |
+| Temperature Agent | 连接、读温度、设定目标、等待稳定、紧急停止 |
+| Measurement Agent | 检查 CHI、配置 EIS、执行测量 |
+| Data Processing Agent | 读取 EIS、拟合 Rb、计算电导率、Arrhenius 拟合 |
+| Strategy Agent | 相变区间预测、下一温度步长建议 |
+| Safety Agent | 温度范围、降温步长检查 |
+| Report Agent | 基于已提供事实生成 Markdown 报告 |
+| Memory Agent | 保存、精确读取、按样品列出 Store memory |
+| External Knowledge Agent | 调用由外部 MCP 进程提供的样品目录和仪器手册工具 |
 
-Measurement、Data Processing、Strategy 和 Report Tools 采用薄适配层复用根目录现有确定性函数。Agent 负责推理与选择，旧版函数负责测量仿真、科学计算或文件生成。Temperature Tools 延续 Phase 1 的独立实现和执行层安全校验。
-
-## Nested ReAct 与上下文隔离
-
-Supervisor 和每个专业 Agent 都通过 `create_agent()` 创建。LangChain 运行时负责循环：
+每个 specialist 都是独立 `create_agent()`，只绑定本领域工具。其内部保留真实的 ReAct 循环：
 
 ```text
 LLM -> tool_call -> ToolMessage -> LLM -> next tool_call / final answer
 ```
 
-Supervisor 根据用户目标和已返回结果动态决定下一个 Sub-Agent，Python 中没有写死 Agent 调用顺序。子 Agent 在独立 messages 上下文中完成本领域 ReAct，Wrapper 只把子 Agent 的 final response 返回给 Supervisor。
+## 三类状态与外部能力
 
-Supervisor 遵循 minimal delegation：只调用完成当前目标所必需的专业 Agent。每次收到专业 Agent 结果后，先判断用户目标是否已经完成；若已完成则直接回答，不自动扩展成测量、分析、策略和报告的全流水线。Safety Agent 用于显式安全审查、异常大步长或高风险/模糊动作，普通温控仍由 Temperature Tool 的确定性安全检查提供最终执行边界。
+### Checkpointer：同一 thread 的短期上下文
 
-Phase 2 尚未定义结构化 `LabState`。跨 Agent 数据通过 Supervisor 当前 messages 中的 ToolMessage 和下一次显式 query 传递，例如：
+`runtime/persistence.py` 使用 `SqliteSaver` 将 Supervisor conversation state 保存到 `runtime/checkpoints.sqlite`。调用必须提供：
 
-```text
-Measurement final: file_path=...
-  -> Supervisor ToolMessage
-  -> data_processing_subagent(query="Analyze file_path=..., thickness=..., area=...")
+```python
+config = {"configurable": {"thread_id": "experiment-001"}}
 ```
 
-`--trace` 可以分别查看 Supervisor 与每个实际被调用子 Agent 的消息边界。
+同一 `thread_id` 能在后续 invocation，乃至重新启动 Python 后，继续读取该 thread 的消息状态；不同 `thread_id` 不共享这些短期消息。生成的 SQLite 文件不会提交到 Git。
 
-仓库中的 smoke tests 使用可控的 tool-calling 测试模型驱动真实 `create_agent()` runtime，因此无需在线 API 也能验证消息循环、工具隔离和 Sub-Agent 子集组合；它只存在于测试目录，不是产品运行时的 fake LLM fallback。Scripted routing tests 验证的是“架构允许选择 specialist subset，系统没有固定流水线”，并不声称能够证明真实 LLM 的 routing quality。
+### Store：跨 thread 的应用记忆
 
-## Dynamic delegation examples
+Memory Agent 的三个工具通过注入的 `ToolRuntime.store` 访问 LangGraph Store：
 
-### Example A：仅温控
+- `save_sample_memory`
+- `get_sample_memory`
+- `search_sample_memories`
 
-User：`Connect the controller and stabilize temperature at 260 K.`
+namespace 为 `("samples", sample_id)`。当前使用 `InMemoryStore`，在共享同一 Store 实例的前提下可以跨 thread，但**不能跨 Python 进程重启持久化**。生产部署应替换为持久 Store 后端。当前 Store 未配置 embeddings，因此 `search_sample_memories` 是 namespace 下的列表检索，不宣称语义向量检索。
 
-```text
-User
-  -> Supervisor
-  -> Temperature Agent
-  -> Supervisor
-  -> Final
-```
+### MCP：访问另一进程提供的能力
 
-目标在温度稳定后已经满足，因此不调用 Measurement、Data Processing、Strategy 或 Report。
+`mcp/server.py` 是独立 FastMCP stdio server，`mcp/client.py` 使用 `MultiServerMCPClient.get_tools()` 发现并转换 MCP tools，未手工复制工具 schema。External Knowledge Agent 再基于这些 MCP-adapted tools 执行 ReAct。
 
-### Example B：仅分析已有 EIS 文件
-
-User：`Analyze EIS file xxx.txt using thickness 0.1 cm and area 1.0 cm2.`
+当前 MCP 数据只是明确标注来源的静态演示数据，不是真实厂商数据库。
 
 ```text
-User
-  -> Supervisor
-  -> Data Processing Agent
-  -> Supervisor
-  -> Final
+Store / Memory = Agent 应用自身保留的实验事实
+MCP            = 访问另一进程或服务所托管能力的互操作协议
 ```
 
-用户已经给出文件和样品几何参数，因此无需先调用 Temperature 或 Measurement。
+例如，“上周对 YSZ-001 观察到了什么？”应走 Memory/Store；“外部样品目录如何描述 YSZ-8？”应走 MCP。
 
-### Example C：仅安全审查
+## HITL 与恢复
 
-User：`Is 500 K a safe target?`
+Supervisor 可选启用官方 `HumanInTheLoopMiddleware`。当前 demo policy 在执行以下高层调用前中断：
+
+- `temperature_control_subagent`：允许 approve、edit、reject
+- `measurement_subagent`：允许 approve、reject
+
+状态恢复链路为：
 
 ```text
-User
-  -> Supervisor
-  -> Safety Agent
-  -> Supervisor
-  -> Final
+LLM proposes subagent tool
+-> HITL middleware interrupts before execution
+-> Checkpointer saves state
+-> human decision
+-> Command(resume={"decisions": [...]}) with the same thread_id
+-> graph continues from the saved state
 ```
 
-Safety Agent 只审查风险，不实际调用 `set_target_temperature` 或执行温控动作。
+这是按高层 subagent 名称拦截的粗粒度演示策略，不是生产级权限系统。若未来要区分 `read_temperature` 与 `set_temperature`，应增加 lower-level action policy 或自定义 middleware。HITL 必须配合 Checkpointer 使用。
 
-### Example D：完整闭环任务
-
-User：`Run a complete closed-loop conductivity experiment and generate a report.`
+## 目录
 
 ```text
-User
-  -> Supervisor
-  -> Safety / Temperature
-  -> Measurement
-  -> Data Processing
-  -> Strategy
-  -> ...
-  -> Report
-  -> Supervisor Final
+langchain_version/
+|-- agents/                 # Supervisor 与八类 specialist builders
+|-- tools/                  # 原子实验工具及 Store memory tools
+|-- runtime/
+|   |-- persistence.py      # sync/async SQLite Checkpointer + shared Store
+|   `-- context.py          # 最小 LabContext 示例
+|-- mcp/
+|   |-- server.py           # 独立 FastMCP stdio demo server
+|   `-- client.py           # MCP tool discovery 与 External Agent builder
+|-- demos/
+|   |-- memory_demo.py
+|   |-- hitl_demo.py
+|   `-- mcp_demo.py
+|-- tests/                  # Phase 2 regression + Phase 3 runtime tests
+|-- model.py                # OpenAI-compatible model configuration
+`-- main.py                 # 普通持久化 Supervisor CLI
 ```
 
-只有完整实验目标才可能组合较长链路。Agent 顺序没有编码成 Python workflow；上面的完整链条只是 Supervisor 在运行时根据用户目标和中间结果形成的一种可能路线。
-
-## 真实性与安全边界
-
-- Temperature 和 CHI 当前都只实现 simulation mode；hardware mode 明确抛出 `NotImplementedError`，不能宣称已接入真机闭环。
-- Measurement Tool 是薄适配层：输入校验后调用根目录已有 CHI measurement function，并原样保留其业务输出，不为测试改写测量文件。可拟合的确定性 EIS fixture 仅由 `langchain_version/tests/fixtures.py` 创建。
-- `set_target_temperature` 自身仍从 `configs/safety_limits.json` 执行 Python 安全校验。Safety Agent 的审查结果不能绕过执行 Tool 的最终约束。
-- Strategy Tool 返回的 `GBDT_quantile_placeholder` 是基于曲线梯度、曲率和形状特征的 Phase 2 启发式 demo predictor，不是已经加载或训练完成的真实 GBDT 分位数模型。未来可替换工具内部实现而保持 Agent 接口不变。
-- Report Agent 不使用 RAG，只整理 Supervisor 显式提供的实际结果，并区分 simulation、确定性计算和 heuristic prediction。
+目录名没有使用 `langchain/`，因为本地同名包会遮蔽第三方 `langchain` 依赖。
 
 ## 安装与配置
 
-从仓库根目录安装本目录的独立依赖：
+在仓库根目录执行：
 
 ```powershell
 python -m pip install -r langchain_version/requirements.txt
 ```
 
-设置环境变量，不要把真实 key 写入代码或提交到仓库：
+设置模型环境变量，真实 key 不应写入代码或提交：
 
 ```powershell
 $env:OPENAI_API_KEY="your-api-key"
@@ -158,50 +144,66 @@ $env:OPENAI_MODEL="gpt-4.1-mini"
 $env:LAB_SIMULATION_MODE="true"
 ```
 
-兼容 OpenAI 接口的其他服务也可通过 `OPENAI_BASE_URL` 和 `OPENAI_MODEL` 配置，但模型必须支持 tool calling。缺少 API key 时程序明确报错，不使用关键词规则伪装 LLM。
+模型必须支持 tool calling。未配置 API key 时程序会明确报错，不使用关键词路由或规则脚本伪装 LLM。
 
-## 运行
+## 运行示例
 
-运行覆盖主要链路的默认多 Agent demo：
-
-```powershell
-python -m langchain_version.main
-```
-
-显示 Supervisor 与所有实际被调用专业 Agent 的消息轨迹：
+普通 Supervisor conversation，并持久化到指定 thread：
 
 ```powershell
-python -m langchain_version.main --trace
+python -m langchain_version.main "Set and stabilize temperature at 260 K." --thread-id experiment-001
+python -m langchain_version.main "What did we just do?" --thread-id experiment-001
+python -m langchain_version.main "What did another thread do?" --thread-id experiment-002
 ```
 
-传入任意任务：
+显示 Supervisor 和实际被调用 specialist 的消息轨迹：
 
 ```powershell
-python -m langchain_version.main "Review whether a target of 500 K is safe."
+python -m langchain_version.main "Review whether 500 K is safe." --thread-id safety-001 --trace
 ```
 
-Trace 结构示例：
+Store 跨 thread demo（两个 thread 必须处于同一 Python 进程，才能共享当前 `InMemoryStore`）：
 
-```text
-=== Supervisor Messages ===
-HumanMessage
-AIMessage(tool_call: safety_subagent)
-ToolMessage
-AIMessage(tool_call: temperature_control_subagent)
-...
-
-=== Safety Agent Messages (run 1) ===
-HumanMessage
-AIMessage(tool_call: check_temperature_limits)
-ToolMessage
-AIMessage(final)
-
-=== Temperature Agent Messages (run 1) ===
-...
+```powershell
+python -m langchain_version.demos.memory_demo
 ```
 
-本次未调用的 Agent 不输出空 trace。
+HITL approve/reject 与 checkpoint resume：
 
-## 当前范围
+```powershell
+python -m langchain_version.demos.hitl_demo --thread-id hitl-approve-001 --decision approve
+python -m langchain_version.demos.hitl_demo --thread-id hitl-reject-001 --decision reject
+```
 
-Phase 2 聚焦 Multi-Agent delegation、Sub-Agent-as-Tool、Nested ReAct 和 context isolation。尚未加入 RAG、HITL/interrupt、MCP、Checkpointer、Store、Long-term Memory、自定义复杂 LabState、强化学习或真实硬件接入。
+真实 stdio MCP discovery 与调用链：
+
+```powershell
+python -m langchain_version.demos.mcp_demo
+```
+
+MCP server 也可单独启动以观察其 stdio 服务：
+
+```powershell
+python -m langchain_version.mcp.server
+```
+
+## 测试
+
+测试模型只用于离线、确定性验证真实 `create_agent()` 消息循环，不进入产品运行路径：
+
+```powershell
+python -m unittest discover -s langchain_version/tests -v
+```
+
+覆盖内容包括：Phase 2 工具隔离、Nested ReAct、minimal delegation 和安全回归；Phase 3 SQLite thread 恢复、Store 跨 thread、HITL interrupt/approve/reject/resume，以及 MCP server/tool discovery/Agent trace。
+
+## 真实性边界
+
+- 温控和 CHI 仍是 simulation mode；hardware mode 未接入真机。
+- `GBDT_quantile_placeholder` 是启发式接口占位，不是已训练的 GBDT 模型。
+- `InMemoryStore` 不跨进程持久化，也未启用向量语义搜索。
+- MCP server 是真实独立进程和真实协议调用，但其内容是静态 demo 数据。
+- HITL 是高层工具级 demo policy，不是生产级精细权限控制。
+- Report Agent 只基于显式输入整理事实；当前 LangChain 版本没有伪称已接入完整论文 RAG。
+
+需要牢记：**Checkpointer != Store，Store != MCP，Memory != Checkpointer alone，HITL depends on persistence，MCP is an interoperability protocol。**

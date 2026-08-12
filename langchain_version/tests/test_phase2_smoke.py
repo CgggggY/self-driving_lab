@@ -15,6 +15,7 @@ from langchain_version.agents.data_processing_agent import (
     build_data_processing_agent,
 )
 from langchain_version.agents.measurement_agent import build_measurement_agent
+from langchain_version.agents.memory_agent import build_memory_agent
 from langchain_version.agents.report_agent import build_report_agent
 from langchain_version.agents.safety_agent import build_safety_agent
 from langchain_version.agents.strategy_agent import build_strategy_agent
@@ -115,7 +116,7 @@ class _FailIfInvokedAgent:
 
 
 def _specialist_mapping(**overrides: Any) -> dict[str, Any]:
-    """Build a six-tool mapping whose non-overridden agents must stay unused."""
+    """Build a seven-tool mapping whose non-overridden agents must stay unused."""
     names = [
         "temperature_control_subagent",
         "measurement_subagent",
@@ -123,6 +124,7 @@ def _specialist_mapping(**overrides: Any) -> dict[str, Any]:
         "strategy_subagent",
         "safety_subagent",
         "report_subagent",
+        "memory_subagent",
     ]
     mapping = {name: _FailIfInvokedAgent(name) for name in names}
     mapping.update(overrides)
@@ -414,6 +416,9 @@ class Phase2SmokeTests(unittest.TestCase):
         strategy_model = _strategy_model()
         safety_model = _safety_model()
         report_model = _report_model()
+        memory_model = ScriptedToolCallingModel(
+            responses=[AIMessage(content="No memory operation was requested.")]
+        )
 
         specialist_agents = {
             "temperature_control_subagent": build_temperature_agent(
@@ -424,6 +429,7 @@ class Phase2SmokeTests(unittest.TestCase):
             "strategy_subagent": build_strategy_agent(strategy_model),
             "safety_subagent": build_safety_agent(safety_model),
             "report_subagent": build_report_agent(report_model),
+            "memory_subagent": build_memory_agent(memory_model),
         }
         handoff: dict[str, Any] = {}
 
@@ -574,6 +580,7 @@ class Phase2SmokeTests(unittest.TestCase):
                 "strategy_subagent",
                 "safety_subagent",
                 "report_subagent",
+                "memory_subagent",
             ],
         )
         self.assertEqual(
@@ -606,6 +613,7 @@ class Phase2SmokeTests(unittest.TestCase):
             report_model.bound_tool_names,
             ["generate_experiment_report"],
         )
+        self.assertEqual(memory_model.bound_tool_names, [])
         final = _json_content(result["messages"][-1])
         self.assertEqual(final["model_type"], "GBDT_quantile_placeholder")
         self.assertTrue(Path(final["report_path"]).is_file())

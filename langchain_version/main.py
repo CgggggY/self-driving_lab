@@ -1,4 +1,4 @@
-"""Command-line entry point for the LangChain Phase 2 supervisor."""
+"""Command-line entry point for the persistent Phase 3 Supervisor."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from langchain_version.agents.supervisor import build_supervisor
 from langchain_version.model import ModelConfigurationError
+from langchain_version.runtime.persistence import create_runtime_resources
 
 
 DEFAULT_TASK = """
@@ -48,7 +49,7 @@ def _final_content(result: dict[str, Any]) -> Any:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run the Phase 2 LangChain multi-agent supervisor."
+        description="Run the Phase 3 LangChain multi-agent Supervisor."
     )
     parser.add_argument("task", nargs="?", default=DEFAULT_TASK)
     parser.add_argument(
@@ -56,24 +57,34 @@ def main() -> int:
         action="store_true",
         help="Print Supervisor and invoked specialist message histories.",
     )
+    parser.add_argument(
+        "--thread-id",
+        default="experiment-001",
+        help="Checkpoint thread used for short-term conversation persistence.",
+    )
     args = parser.parse_args()
 
     specialist_runs: list[tuple[str, list[BaseMessage]]] = []
     try:
-        supervisor = build_supervisor(
-            message_recorder=lambda label, messages: specialist_runs.append(
-                (label, messages)
+        with create_runtime_resources() as runtime:
+            supervisor = build_supervisor(
+                message_recorder=lambda label, messages: specialist_runs.append(
+                    (label, messages)
+                ),
+                checkpointer=runtime.checkpointer,
+                store=runtime.store,
             )
-        )
-        result = supervisor.invoke(
-            {"messages": [{"role": "user", "content": args.task}]}
-        )
+            result = supervisor.invoke(
+                {"messages": [{"role": "user", "content": args.task}]},
+                config={"configurable": {"thread_id": args.thread_id}},
+            )
     except ModelConfigurationError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
     print("\nSupervisor final answer:")
     print(_final_content(result))
+    print(f"\nCheckpoint thread: {args.thread_id}")
 
     if args.trace:
         _print_messages("Supervisor Messages", list(result["messages"]))

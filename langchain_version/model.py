@@ -12,7 +12,7 @@ class ModelConfigurationError(RuntimeError):
 
 
 def create_chat_model() -> ChatOpenAI:
-    """Create the OpenAI-compatible chat model used by all Phase 1 agents."""
+    """Create the OpenAI-compatible tool-calling model shared by the agents."""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key or api_key == "replace-with-your-api-key":
         raise ModelConfigurationError(
