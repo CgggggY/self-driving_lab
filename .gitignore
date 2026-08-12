@@ -5,3 +5,5 @@ web_server.err.log
 memory/report.md
 memory/simulated_eis/
 rag/vector_index.pkl
+langchain_version/runtime/*.sqlite
+langchain_version/runtime/*.sqlite-*
